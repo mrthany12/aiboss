@@ -1,0 +1,78 @@
+name: Extract source files from fakeflick.rar
+
+on:
+  push:
+    branches:
+      - ai/extract-fakeflick-source
+
+permissions:
+  contents: read
+
+jobs:
+  extract-source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out this branch
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install archive extractor
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y unar
+
+      - name: Extract archive without running its contents
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/fakeflick-unpack source-only
+          unar -q -o /tmp/fakeflick-unpack fakeflick.rar
+          python3 - <<'PY'
+          from pathlib import Path
+          import shutil
+
+          root = Path("/tmp/fakeflick-unpack").resolve()
+          out = Path("source-only").resolve()
+          allowed = {
+              ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx",
+              ".inl", ".inc", ".sln", ".vcxproj", ".filters", ".props",
+              ".targets", ".cmake", ".py", ".lua", ".rc", ".def",
+              ".manifest", ".asm"
+          }
+          manifest = []
+          total = 0
+
+          for item in root.rglob("*"):
+              if item.is_symlink() or not item.is_file():
+                  continue
+              resolved = item.resolve()
+              if not resolved.is_relative_to(root):
+                  continue
+              if item.suffix.lower() not in allowed:
+                  continue
+              size = item.stat().st_size
+              if size > 5 * 1024 * 1024 or total + size > 50 * 1024 * 1024:
+                  manifest.append(f"SKIPPED (size limit): {item.relative_to(root)}")
+                  continue
+              rel = item.relative_to(root)
+              dest = out / rel
+              dest.parent.mkdir(parents=True, exist_ok=True)
+              shutil.copyfile(item, dest)
+              total += size
+              manifest.append(f"EXTRACTED: {rel} ({size} bytes)")
+
+          (out / "EXTRACTION-MANIFEST.txt").write_text(
+              "\\n".join(manifest) + "\\n", encoding="utf-8"
+          )
+          print(f"Copied {sum(x.startswith('EXTRACTED:') for x in manifest)} source/project files ({total} bytes).")
+          PY
+
+      - name: Upload source-only artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: fakeflick-source-only
+          path: source-only/
+          if-no-files-found: error
+          retention-days: 2
