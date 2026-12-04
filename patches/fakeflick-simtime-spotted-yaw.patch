@@ -209,7 +209,7 @@
  void __fastcall detours::UpdateClientSideAnimation(Player* ecx, void* edx)
  {
  	using orig_t = void(__thiscall*)(Player*);
-@@ -2158,19 +2321,27 @@
+@@ -2157,20 +2320,31 @@
  		const float old_simulation_time = ecx->m_flOldSimulationTime();
  		const float duck_amount = ecx->m_flDuckAmount();
 -		const float lower_body_yaw = ecx->m_flLowerBodyYawTarget();
