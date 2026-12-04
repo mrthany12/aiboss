@@ -212,7 +212,11 @@
 @@ -2158,19 +2321,27 @@
  		const float old_simulation_time = ecx->m_flOldSimulationTime();
  		const float duck_amount = ecx->m_flDuckAmount();
- 		const float lower_body_yaw = ecx->m_flLowerBodyYawTarget();
+-		const float lower_body_yaw = ecx->m_flLowerBodyYawTarget();
++		float lower_body_yaw = ecx->m_flLowerBodyYawTarget();
++		if (data.m_has_spotted_foot_yaw
++			&& GetTickCount64() - data.m_spotted_update_ms <= 1500)
++			lower_body_yaw = data.m_spotted_foot_yaw;
 +
 +		// The proxy's zero value is the encoded base-tick sentinel. It is not
 +		// a usable animation record and must not poison resolver history.
