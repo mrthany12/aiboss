@@ -1,0 +1,275 @@
+--- a/fakeflick/src/detours.h
++++ b/fakeflick/src/detours.h
+@@ -46,6 +46,12 @@
+ 	bool  m_last_airborne = false;
+ 	bool  m_has_last_applied_yaw = false;
+ 	bool  m_has_animation_sample = false;
++	uint32_t m_last_network_anim_signature = 0;
++	bool  m_has_network_anim_signature = false;
++	float m_spotted_foot_yaw = 0.f;
++	float m_spotted_origin[3]{};
++	ULONGLONG m_spotted_update_ms = 0;
++	bool  m_has_spotted_foot_yaw = false;
+ 	std::array<std::array<ResolverCandidateScore, 8>, 4> m_candidate_scores{};
+ 
+ 	void reset_missed_shots() {
+@@ -135,6 +141,8 @@
+ 
+ 	void reset_animation_history() {
+ 		m_has_animation_sample = false;
++		m_has_network_anim_signature = false;
++		m_last_network_anim_signature = 0;
+ 		m_has_last_applied_yaw = false;
+ 		m_last_simulation_delta = 0.f;
+ 		m_animation_advance_count = 0;
+@@ -247,6 +255,7 @@
+ 	inline CDetourHook DrawModelExecute;
+ 	inline CDetourHook ConsoleColorPrint;
+ 	inline CDetourHook UpdateCSA;
++	inline CDetourHook DispatchUserMessage;
+ 	inline CDetourHook PaintTraverse;
+ }
+ 
+@@ -261,5 +270,6 @@
+ 	void __cdecl      ChatPrintf( void* thisptr, int iPlayerIndex, int iFilter, const char* fmt, ... );
+ 	void __fastcall   DrawModelExecute( void* ecx, void* edx, IMatRenderContext* ctx, ModelRenderInfo_t& info, matrix3x4_t* pBoneToWorld );
+ 	void __fastcall   UpdateClientSideAnimation( Player* ecx, void* edx );
++	bool __fastcall   DispatchUserMessage( void* ecx, void* edx, int msg_type, void* msg_data );
+ 	void __fastcall   PaintTraverse( IPanel* ecx, void* edx, VPANEL panel, bool force_repaint, bool allow_force );
+ };
+--- a/fakeflick/src/detours.cpp
++++ b/fakeflick/src/detours.cpp
+@@ -2130,6 +2130,169 @@
+ 	original(ecx, clr, text, args);
+ }
+ 
++// Source's bf_read layout for CHLClient::DispatchUserMessage.
++struct BFReadLayout {
++	const uint8_t* data;
++	const uint8_t* data_in;
++	int data_bits;
++	int data_bytes;
++	int cur_bit;
++	bool overflow;
++	bool assert_on_overflow;
++	const char* debug_name;
++};
++
++static bool ReadProtoVarint(const uint8_t*& cursor, const uint8_t* end, uint64_t& value)
++{
++	value = 0;
++	for (int shift = 0; shift < 64 && cursor < end; shift += 7) {
++		const uint8_t byte = *cursor++;
++		value |= static_cast<uint64_t>(byte & 0x7Fu) << shift;
++		if ((byte & 0x80u) == 0)
++			return true;
++	}
++	return false;
++}
++
++static bool SkipProtoField(uint32_t wire_type, const uint8_t*& cursor, const uint8_t* end)
++{
++	uint64_t length = 0;
++	switch (wire_type) {
++	case 0: return ReadProtoVarint(cursor, end, length);
++	case 1:
++		if (end - cursor < 8) return false;
++		cursor += 8; return true;
++	case 2:
++		if (!ReadProtoVarint(cursor, end, length) || length > static_cast<uint64_t>(end - cursor)) return false;
++		cursor += static_cast<size_t>(length); return true;
++	case 5:
++		if (end - cursor < 4) return false;
++		cursor += 4; return true;
++	default: return false;
++	}
++}
++
++static void ParseSpottedEntityRecord(const uint8_t* data, size_t size)
++{
++	if (!data || size == 0 || size > 65536)
++		return;
++
++	const uint8_t* cursor = data;
++	const uint8_t* end = data + size;
++	while (cursor < end) {
++		uint64_t tag = 0;
++		if (!ReadProtoVarint(cursor, end, tag) || tag == 0)
++			return;
++		const uint32_t field = static_cast<uint32_t>(tag >> 3);
++		const uint32_t wire = static_cast<uint32_t>(tag & 7);
++		if (wire != 2) {
++			if (!SkipProtoField(wire, cursor, end)) return;
++			continue;
++		}
++
++		uint64_t length = 0;
++		if (!ReadProtoVarint(cursor, end, length) || length > static_cast<uint64_t>(end - cursor))
++			return;
++		const uint8_t* nested = cursor;
++		const uint8_t* nested_end = cursor + static_cast<size_t>(length);
++		cursor = nested_end;
++		if (field != 1)
++			continue;
++
++		int entity_index = -1;
++		float origin[3]{};
++		float foot_yaw = 0.f;
++		bool have_yaw = false;
++		while (nested < nested_end) {
++			uint64_t child_tag = 0;
++			if (!ReadProtoVarint(nested, nested_end, child_tag) || child_tag == 0)
++				break;
++			const uint32_t child_field = static_cast<uint32_t>(child_tag >> 3);
++			const uint32_t child_wire = static_cast<uint32_t>(child_tag & 7);
++			if (child_field == 1 && child_wire == 0) {
++				uint64_t value = 0;
++				if (!ReadProtoVarint(nested, nested_end, value)) break;
++				entity_index = static_cast<int>(value);
++			}
++			else if (child_field >= 3 && child_field <= 6 && child_wire == 5) {
++				if (nested_end - nested < 4) break;
++				float value = 0.f;
++				std::memcpy(&value, nested, sizeof(value));
++				nested += 4;
++				if (child_field <= 5)
++					origin[child_field - 3] = value * 0.25f;
++				else {
++					foot_yaw = value;
++					have_yaw = true;
++				}
++			}
++			else if (!SkipProtoField(child_wire, nested, nested_end))
++				break;
++		}
++
++		if (entity_index >= 1 && entity_index <= 64 && have_yaw) {
++			ResolverData& record = g_resolver_data[entity_index - 1];
++			record.m_spotted_foot_yaw = std::remainderf(foot_yaw, 360.f);
++			record.m_spotted_origin[0] = origin[0];
++			record.m_spotted_origin[1] = origin[1];
++			record.m_spotted_origin[2] = origin[2];
++			record.m_spotted_update_ms = GetTickCount64();
++			record.m_has_spotted_foot_yaw = true;
++		}
++	}
++}
++
++static uint32_t NetworkAnimationSignature(Player* player)
++{
++	if (!player || !player->m_AnimOverlay())
++		return 0;
++
++	// Layer 11's alive-loop cycle is generated locally and is not stable
++	// across server/client builds, so it is intentionally excluded.
++	uint32_t hash = 2166136261u;
++	const C_AnimationLayer* layers = player->m_AnimOverlay();
++	for (int i = 0; i < 13; ++i) {
++		if (i == 11)
++			continue;
++
++		const C_AnimationLayer& layer = layers[i];
++		uint32_t values[] = {
++			static_cast<uint32_t>(layer.m_sequence),
++			static_cast<uint32_t>(layer.m_order),
++			static_cast<uint32_t>(layer.m_activty),
++			static_cast<uint32_t>(layer.m_flags)
++		};
++		uint32_t float_bits[3]{};
++		std::memcpy(&float_bits[0], &layer.m_weight, sizeof(uint32_t));
++		std::memcpy(&float_bits[1], &layer.m_cycle, sizeof(uint32_t));
++		std::memcpy(&float_bits[2], &layer.m_playback_rate, sizeof(uint32_t));
++
++		for (uint32_t value : values) {
++			hash ^= value;
++			hash *= 16777619u;
++		}
++		for (uint32_t value : float_bits) {
++			hash ^= value;
++			hash *= 16777619u;
++		}
++	}
++	return hash;
++}
++
++bool __fastcall detours::DispatchUserMessage(void* ecx, void* edx, int msg_type, void* msg_data)
++{
++	using original_t = bool(__thiscall*)(void*, int, void*);
++	static auto original = originals::DispatchUserMessage.GetOriginal<original_t>();
++
++	// CS_UM_ProcessSpottedEntityUpdate in the CS:GO 2018 usermessage enum.
++	if (msg_type == 25 && msg_data) {
++		const auto* reader = static_cast<const BFReadLayout*>(msg_data);
++		if (reader->data && reader->data_bytes > 0 && reader->data_bytes <= 65536)
++			ParseSpottedEntityRecord(reader->data, static_cast<size_t>(reader->data_bytes));
++	}
++	return original(ecx, msg_type, msg_data);
++}
++
+ void __fastcall detours::UpdateClientSideAnimation(Player* ecx, void* edx)
+ {
+ 	using orig_t = void(__thiscall*)(Player*);
+@@ -2158,19 +2321,27 @@
+ 		const float old_simulation_time = ecx->m_flOldSimulationTime();
+ 		const float duck_amount = ecx->m_flDuckAmount();
+ 		const float lower_body_yaw = ecx->m_flLowerBodyYawTarget();
++
++		// The proxy's zero value is the encoded base-tick sentinel. It is not
++		// a usable animation record and must not poison resolver history.
++		if (simulation_time <= 0.0001f) {
++			original(ecx);
++			return;
++		}
++
+ 		bool has_previous_animation = data.m_has_animation_sample;
++		const uint32_t network_anim_signature = NetworkAnimationSignature(ecx);
++		const bool network_animation_changed = !data.m_has_network_anim_signature
++			|| network_anim_signature != data.m_last_network_anim_signature;
+ 		const float incoming_simulation_delta = has_previous_animation
+ 			? simulation_time - data.m_last_simulation_time : 0.f;
+-		const bool simulation_discontinuity = has_previous_animation
+-			&& (incoming_simulation_delta < -0.001f || incoming_simulation_delta > 2.0f);
+-		if (simulation_discontinuity) {
+-			AimbotDebugLog("animation_reset", "target_index=%d reason=simulation_time_discontinuity previous_sim=%.3f current_sim=%.3f raw_delta=%.3f",
+-				idx, data.m_last_simulation_time, simulation_time, incoming_simulation_delta);
+-			data.reset_animation_history();
+-			has_previous_animation = false;
+-		}
++
++		// Simulation time is transported as a wrapped 8-bit tick delta in this
++		// build. A backward decode is not an entity reset. Prefer networked
++		// animation-layer changes and only accept sane positive simtime deltas.
+ 		const bool simulation_advanced = !has_previous_animation
+-			|| std::fabsf(simulation_time - data.m_last_simulation_time) > 0.0001f;
++			|| network_animation_changed
++			|| (incoming_simulation_delta > 0.0001f && incoming_simulation_delta <= 2.0f);
+ 		ang_t& eyes = ecx->m_angEyeAngles();
+ 		const float current_yaw = eyes.y;
+ 		float input_yaw = current_yaw;
+@@ -2207,8 +2378,10 @@
+ 			const float previous_lby = data.m_last_lby_yaw;
+ 			const float previous_duck = data.m_last_duck_amount;
+ 			const bool previous_airborne = data.m_last_airborne;
+-			data.m_last_simulation_delta = has_previous_animation
+-				? simulation_time - data.m_last_simulation_time : 0.f;
++			data.m_last_simulation_delta = has_previous_animation && incoming_simulation_delta > 0.f
++				? incoming_simulation_delta : 0.f;
++			data.m_last_network_anim_signature = network_anim_signature;
++			data.m_has_network_anim_signature = true;
+ 			data.m_last_simulation_time = simulation_time;
+ 			data.m_last_old_simulation_time = old_simulation_time;
+ 			data.m_last_duck_amount = duck_amount;
+@@ -2627,6 +2800,13 @@
+ 		Address ucsa = pattern::find(g_csgo.m_client_dll, XOR("55 8B EC 51 56 8B F1 80 BE ? ? ? ? ? 74 36"));
+ 		if (ucsa)
+ 			originals::UpdateCSA.Create(ucsa.as< void* >(), &UpdateClientSideAnimation);
++	}
++
++	// Capture ProcessSpottedEntityUpdate before the radar consumes it.
++	if (g_csgo.m_client) {
++		void* dispatch = util::get_method<void*>(g_csgo.m_client, CHLClient::DISPATCHUSERMESSAGE);
++		if (dispatch)
++			originals::DispatchUserMessage.Create(dispatch, &DispatchUserMessage);
+ 	}
+ 
+ 	g_csgo.MainForm = pattern::find(g_csgo.m_family_dll, XOR("B9 ? ? ? ? E8 ? ? ? ? B9 ? ? ? ? E8 ? ? ? ? B9 ? ? ? ? E8 ? ? ? ? B9 ? ? ? ? E8 ? ? ? ? 8B 8B")).at< void* >(0x1);
