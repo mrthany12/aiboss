@@ -27,9 +27,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          7zz t fakeflick.rar
+          7z t fakeflick.rar
           mkdir -p /tmp/fakeflick-unpack source-only
-          7zz x -y -o/tmp/fakeflick-unpack fakeflick.rar
+          7z x -y -o/tmp/fakeflick-unpack fakeflick.rar
 
           python3 - <<'PY'
           from pathlib import Path
