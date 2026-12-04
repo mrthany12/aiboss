@@ -109,7 +109,8 @@
 +		const uint8_t* nested = cursor;
 +		const uint8_t* nested_end = cursor + static_cast<size_t>(length);
 +		cursor = nested_end;
-+		if (field != 1)
++		// Field 1 is new_update; field 2 contains repeated entity_updates.
++		if (field != 2)
 +			continue;
 +
 +		int entity_index = -1;
@@ -127,15 +128,14 @@
 +				if (!ReadProtoVarint(nested, nested_end, value)) break;
 +				entity_index = static_cast<int>(value);
 +			}
-+			else if (child_field >= 3 && child_field <= 6 && child_wire == 5) {
-+				if (nested_end - nested < 4) break;
-+				float value = 0.f;
-+				std::memcpy(&value, nested, sizeof(value));
-+				nested += 4;
++			else if (child_field >= 3 && child_field <= 6 && child_wire == 0) {
++				uint64_t encoded = 0;
++				if (!ReadProtoVarint(nested, nested_end, encoded)) break;
++				const int32_t value = static_cast<int32_t>(static_cast<uint32_t>(encoded));
 +				if (child_field <= 5)
-+					origin[child_field - 3] = value * 0.25f;
++					origin[child_field - 3] = static_cast<float>(value) * 0.25f;
 +				else {
-+					foot_yaw = value;
++					foot_yaw = static_cast<float>(value);
 +					have_yaw = true;
 +				}
 +			}
