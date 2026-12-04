@@ -18,17 +18,19 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install archive extractor
+      - name: Install 7-Zip
         run: |
           sudo apt-get update
-          sudo apt-get install -y unar
+          sudo apt-get install -y 7zip
 
-      - name: Extract archive without running its contents
+      - name: Test and extract archive without running its contents
         shell: bash
         run: |
           set -euo pipefail
+          7zz t fakeflick.rar
           mkdir -p /tmp/fakeflick-unpack source-only
-          unar -q -o /tmp/fakeflick-unpack fakeflick.rar
+          7zz x -y -o/tmp/fakeflick-unpack fakeflick.rar
+
           python3 - <<'PY'
           from pathlib import Path
           import shutil
